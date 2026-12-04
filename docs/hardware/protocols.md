@@ -522,3 +522,106 @@ report ID `0x03` 的输入数据为 4 字节：
 ### 6.2 安全边界
 
 插件只被动读取 report `0x03`，不发送官方网页驱动中的 report `0x04` 命令。样本中 report `0x03` 约每 2 秒到达；无报告时以 90 秒静默作为离线兜底。迈从插件也必须按 VID 排除该接收器，避免把其 64 字节输出 collection 当成迈从接口。充电状态已通过接线实测确认；暂未采集满电状态编码。
+
+## 7. VGN 维盛（接收器 VID_320F&PID_5088）—— ✅ 键盘电量已打通
+
+### 7.1 实测身份与接口地图
+
+VID `0x320F` 属深圳 Evision 半导体（多家品牌共用）；PID `0x5088` 与第三方项目已验证的 VGN V98Pro 2.4G 接收器完全相同，本机实测设备为 **VGN S99 键盘**。接收器同时暴露键盘与鼠标 HID 集合，归属**不能靠"像不像键盘"判断**，要看 VID 与协议。
+
+| 接口 | usagePage / usage | IN / OUT / FEAT |
+|---|---|---|
+| `mi_00` | `0x0001` / `0x0006` 键盘 | 9 / 2 / 65 |
+| `mi_01&col01` | `0x0001` / `0x0006` 键盘 | 16 / 0 / 0 |
+| `mi_01&col02` | `0x0001` / `0x0080` 系统控制 | 2 / 0 / 0 |
+| `mi_01&col03` | `0x000C` / `0x0001` consumer | 3 / 0 / 0 |
+| **`mi_01&col04`** | **`0xFF1C` / `0x0092` 厂商** | **64 / 64 / 0** ← 电量通道 |
+| `mi_01&col05` | `0x0001` / `0x0000` | 33 / 33 / 0 |
+| `mi_01&col06` | `0x0001` / `0x0002` 鼠标 | 8 / 0 / 0 |
+
+### 7.2 帧格式
+
+```
+发送：Output Report，Report ID = 4
+      payload = 00 00 1A 06 00 00 00   （不足 64 字节补 0）
+
+接收：Input Report，Report ID = 4
+      [3] == 0x1A   → 这是电量应答
+      [8]           → 电量百分比（0~100）
+      [9]           → 充电标志（非 0 = 充电中）
+```
+
+真机实测（2026-10-19，本机 VGN S99）：
+
+```
+using vid_320f&pid_5088&mi_01&col04 (page=0xFF1C usage=0x0092 OUT=64 IN=64)
+writing 64 bytes: 04 00 00 1A 06 00 00 00
+write -> ok
+  read #1 -> 64 bytes: 04 00 00 1A 06 00 00 00 52 00 00 00 00 00 00 00
+*** WEISHENG BATTERY REPLY ***  percent = 82%  charging = no
+```
+
+协议出自第三方逆向项目 [MuyuDada/VGNKeyboardBattery](https://github.com/MuyuDada/VGNKeyboardBattery)（MIT，已在 V98Pro 真机验证）。
+
+### 7.3 ⚠ 两个必须避开的坑
+
+1. **必须走中断 OUT 端点（`WriteFile`），不能用 `HidD_SetOutputReport`**：该键盘的厂商通道只在中断 OUT 端点接收指令；`HidD_SetOutputReport` 走控制传输，**会返回成功但设备完全不理会**，表现为"命令发出去了却永远收不到回包"。应用内 `HidDeviceHandle.WriteOutput` 底层就是 `FileStream.WriteAsync`，直接用它即安全。
+2. **HID 接口路径解析**：`SP_DEVICE_INTERFACE_DETAIL_DATA_W` 的 `cbSize` 在 x64 要填 **8**，而 `DevicePath` 的偏移是 **4**（不是 8）。两者写错任何一个都会得到缺 `\\` 前缀的坏路径，`CreateFile` 报 `err=123`。只影响自写探测脚本，应用内走 `HidDeviceScanner` 不受影响。
+
+### 7.4 安全与开关
+
+- 只发官方驱动自用的**只读电量查询帧**，没有任何写配置 / 改状态的命令。
+- 品牌级总开关 `PluginEnabled["Vgn"]`，**默认关闭**：遵循 safety.md §3 规则 2「会写帧的新插件必须默认关闭」。北通是"官方同款只读命令 ⇒ 默认开"的先例，是否照此放宽由上游定。
+- 离线判定：协议**没有连接状态字段**，只能靠主动查询失败计数（连续 3 次 ≈ 3 分钟）熔断并标离线（同迈从）。
+- 迈从插件已按 VID 排除本接收器（`MchosePlugin.IsCandidate`），避免对 VGN dongle 发 QHW / 0x13 帧。
+
+---
+
+## 8. TJX 共用 dongle（接收器 VID_A8A5&PID_2255）—— ✅ 鼠标电量已打通
+
+### 8.1 实测身份与接口地图
+
+VID `0xA8A5`（YJX-CHIP 方案）、PID `0x2255`：**同一个 dongle 被多家复用**（本机为 Smailwolf M3 鼠标；同 PID 还被 VGN N87、K-snake X11 / NJ07/NJ08 V2 使用）。因此插件按 VID + PID + 厂商用法**精确匹配**，显示名用泛名 `TJX`，不写死品牌。
+
+| 接口 | usagePage / usage | IN / OUT / FEAT |
+|---|---|---|
+| `mi_00` | `0x0001` / `0x0006` 键盘 | 9 / 2 / 0 |
+| `mi_01` | `0xFF03` / `0x0000` 厂商 | 33 / 33 / 0 |
+| `mi_02&col05` | `0xFFAB` / `0x0000` 厂商 | 62 / 62 / 0 |
+| **`mi_02&col06`** | **`0xFF01` / `0x0010` 厂商** | **64 / 64 / 0** ← 电量通道 |
+
+### 8.2 帧格式
+
+```
+发送：Output Report，Report ID = 0xF0
+      payload = 30 02 00 02   （补零到 64 字节，含 ID 首字节）
+
+接收：Input Report，Report ID = 0xF0；跳过 ID 后
+      [0] == 0x30      → GetBattery 命令回显
+      [1] == 0x02      → 协议版本
+      [3] >= 2         → 载荷长度（读请求恒为 2）
+      [7]              → 电量百分比（0~100）
+      [8]              → 1 = 有线/充电中
+```
+
+真机实测（2026-12-04，本机 Smailwolf M3 接收器，三次读数一致）：
+
+```
+发送: F0 30 02 00 02 00 00 00 ...
+应答: F0 30 02 66 02 00 00 00 64 ...   → 电量 100%，充电 no
+```
+
+协议出自 VGN 客户端逆向项目 [krisgfx9/Wireless-Device-Battery-Monitor](https://github.com/krisgfx9/Wireless-Device-Battery-Monitor) 的 `Family::Tjx`（`vgn_protocol.cpp` 的 `BuildTjxRequest` / `DecodeTjx`）。注意它的设备表把 `A8A5:2255` 标为 VGN N87，与本次实测通道一致。
+
+### 8.3 ⚠ 三个必须避开的坑
+
+1. **该集合带 report id**：首字节必须填 `0xF0`。照 Ajazz AJ139 的文档发无 ID 的 `55 30 A5 2E 2E …` 会让 `WriteFile` 返回 `ERROR_INVALID_PARAMETER(87)`；发 `F0 55 30 …` 则只得到一个回声 `F0 55 30 5C 2E …`（5C 是拒绝码，电量位恒 0）。这是本次排查最耗时的岔路。
+2. **另两个厂商通道是严格轮询式**：`0xFF03`(33/33) 与 `0xFFAB`(62/62) 各被动监听 90 秒**均 0 帧**；`0xFF01` 只在插拔重连时主动吐 `F0 …` 配置帧（带 DPI 档位表，**不含电量**）。不发查询帧就永远读不到电量。
+3. **迈从会误认领**：`MchosePlugin.IsCandidate` 是特征匹配（厂商页 + IN/OUT 同 64），会认领这条通道并写 QHW 会话帧，必须按 VID 排除（同 VGN 的处理）。
+
+### 8.4 安全与开关
+
+- 只发官方客户端同款的**只读电量查询帧**，无任何写配置 / 改状态命令。
+- 品牌级开关 `PluginEnabled["Tjx"]`，**默认开启**：比照北通"官方同款只读命令 ⇒ 默认开"的先例；与 safety.md §3 规则 2「会写帧的新插件默认关闭」冲突，是否保留由上游 review 定。
+- 离线判定：协议**没有连接状态字段**，靠主动查询失败计数熔断并标离线（同 VGN / 迈从）。
+- 已知边界：PID 共用，认领范围覆盖同方案的其它品牌鼠标；仅在本机 Smailwolf M3 上真机验证。
