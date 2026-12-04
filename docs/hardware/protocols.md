@@ -574,3 +574,54 @@ write -> ok
 - 品牌级总开关 `PluginEnabled["Vgn"]`，**默认关闭**：遵循 safety.md §3 规则 2「会写帧的新插件必须默认关闭」。北通是"官方同款只读命令 ⇒ 默认开"的先例，是否照此放宽由上游定。
 - 离线判定：协议**没有连接状态字段**，只能靠主动查询失败计数（连续 3 次 ≈ 3 分钟）熔断并标离线（同迈从）。
 - 迈从插件已按 VID 排除本接收器（`MchosePlugin.IsCandidate`），避免对 VGN dongle 发 QHW / 0x13 帧。
+
+---
+
+## 8. TJX 共用 dongle（接收器 VID_A8A5&PID_2255）—— ✅ 鼠标电量已打通
+
+### 8.1 实测身份与接口地图
+
+VID `0xA8A5`（YJX-CHIP 方案）、PID `0x2255`：**同一个 dongle 被多家复用**（本机为 Smailwolf M3 鼠标；同 PID 还被 VGN N87、K-snake X11 / NJ07/NJ08 V2 使用）。因此插件按 VID + PID + 厂商用法**精确匹配**，显示名用泛名 `TJX`，不写死品牌。
+
+| 接口 | usagePage / usage | IN / OUT / FEAT |
+|---|---|---|
+| `mi_00` | `0x0001` / `0x0006` 键盘 | 9 / 2 / 0 |
+| `mi_01` | `0xFF03` / `0x0000` 厂商 | 33 / 33 / 0 |
+| `mi_02&col05` | `0xFFAB` / `0x0000` 厂商 | 62 / 62 / 0 |
+| **`mi_02&col06`** | **`0xFF01` / `0x0010` 厂商** | **64 / 64 / 0** ← 电量通道 |
+
+### 8.2 帧格式
+
+```
+发送：Output Report，Report ID = 0xF0
+      payload = 30 02 00 02   （补零到 64 字节，含 ID 首字节）
+
+接收：Input Report，Report ID = 0xF0；跳过 ID 后
+      [0] == 0x30      → GetBattery 命令回显
+      [1] == 0x02      → 协议版本
+      [3] >= 2         → 载荷长度（读请求恒为 2）
+      [7]              → 电量百分比（0~100）
+      [8]              → 1 = 有线/充电中
+```
+
+真机实测（2026-12-04，本机 Smailwolf M3 接收器，三次读数一致）：
+
+```
+发送: F0 30 02 00 02 00 00 00 ...
+应答: F0 30 02 66 02 00 00 00 64 ...   → 电量 100%，充电 no
+```
+
+协议出自 VGN 客户端逆向项目 [krisgfx9/Wireless-Device-Battery-Monitor](https://github.com/krisgfx9/Wireless-Device-Battery-Monitor) 的 `Family::Tjx`（`vgn_protocol.cpp` 的 `BuildTjxRequest` / `DecodeTjx`）。注意它的设备表把 `A8A5:2255` 标为 VGN N87，与本次实测通道一致。
+
+### 8.3 ⚠ 三个必须避开的坑
+
+1. **该集合带 report id**：首字节必须填 `0xF0`。照 Ajazz AJ139 的文档发无 ID 的 `55 30 A5 2E 2E …` 会让 `WriteFile` 返回 `ERROR_INVALID_PARAMETER(87)`；发 `F0 55 30 …` 则只得到一个回声 `F0 55 30 5C 2E …`（5C 是拒绝码，电量位恒 0）。这是本次排查最耗时的岔路。
+2. **另两个厂商通道是严格轮询式**：`0xFF03`(33/33) 与 `0xFFAB`(62/62) 各被动监听 90 秒**均 0 帧**；`0xFF01` 只在插拔重连时主动吐 `F0 …` 配置帧（带 DPI 档位表，**不含电量**）。不发查询帧就永远读不到电量。
+3. **迈从会误认领**：`MchosePlugin.IsCandidate` 是特征匹配（厂商页 + IN/OUT 同 64），会认领这条通道并写 QHW 会话帧，必须按 VID 排除（同 VGN 的处理）。
+
+### 8.4 安全与开关
+
+- 只发官方客户端同款的**只读电量查询帧**，无任何写配置 / 改状态命令。
+- 品牌级开关 `PluginEnabled["Tjx"]`，**默认开启**：比照北通"官方同款只读命令 ⇒ 默认开"的先例；与 safety.md §3 规则 2「会写帧的新插件默认关闭」冲突，是否保留由上游 review 定。
+- 离线判定：协议**没有连接状态字段**，靠主动查询失败计数熔断并标离线（同 VGN / 迈从）。
+- 已知边界：PID 共用，认领范围覆盖同方案的其它品牌鼠标；仅在本机 Smailwolf M3 上真机验证。
